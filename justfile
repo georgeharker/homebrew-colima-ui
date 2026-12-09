@@ -90,10 +90,12 @@ p12 cer:
     trap 'security delete-keychain "$kc" 2>/dev/null || true' EXIT
     security unlock-keychain -p "$kc_pass" "$kc"
     security import "$w/ci.p12" -k "$kc" -P "$(cat "$w/p12.pass")" -T /usr/bin/codesign >/dev/null
-    security find-identity -p codesigning "$kc" | grep -F "Developer ID Application" \
-      || { echo "The .p12 imported, but no signing identity came out of it." >&2; exit 1; }
-    echo
-    openssl x509 -in "$w/ci.pem" -noout -enddate | sed 's/notAfter=/Certificate valid until: /'
+    # -v: only identities that chain to Apple's trusted G2 authority.
+    security find-identity -v -p codesigning "$kc" | grep -qF "Developer ID Application" \
+      || { echo "The .p12 imported, but it gives no valid signing identity." >&2; exit 1; }
+    echo "OK: ci.p12 imports as a valid Developer ID signing identity."
+    openssl x509 -in "$w/ci.pem" -noout -fingerprint -sha1 | sed 's/.*=/   SHA-1:       /; s/://g'
+    openssl x509 -in "$w/ci.pem" -noout -enddate | sed 's/notAfter=/   Valid until: /'
     echo "Next:  just secrets <AuthKey_XXXX.p8> <key-id> <issuer-id>"
 
 # 3. Check the App Store Connect API key works for notarization, then upload all secrets
