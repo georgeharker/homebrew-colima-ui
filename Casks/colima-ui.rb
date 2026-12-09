@@ -5,8 +5,7 @@ cask "colima-ui" do
   version "0.3.10"
   sha256 "ab7ac0d2a80af8e955f4c2b24070391a1fb7c64b490c5398c2ff0ec4e9321f90"
 
-  url "https://github.com/georgeharker/homebrew-colima-ui/releases/download/v#{version}/ColimaUI_#{version}_aarch64.dmg",
-      verified: "github.com/georgeharker/homebrew-colima-ui/"
+  url "https://github.com/georgeharker/homebrew-colima-ui/releases/download/v#{version}/ColimaUI_#{version}_aarch64.dmg"
   name "ColimaUI"
   desc "Desktop GUI for Colima, Docker and Kubernetes"
   homepage "https://github.com/vnknowledge2014/colima-ui"
