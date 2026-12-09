@@ -94,7 +94,7 @@ p12 cer:
     security find-identity -v -p codesigning "$kc" | grep -qF "Developer ID Application" \
       || { echo "The .p12 imported, but it gives no valid signing identity." >&2; exit 1; }
     echo "OK: ci.p12 imports as a valid Developer ID signing identity."
-    openssl x509 -in "$w/ci.pem" -noout -fingerprint -sha1 | sed 's/.*=/   SHA-1:       /; s/://g'
+    openssl x509 -in "$w/ci.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g; s/^/   SHA-1:       /'
     openssl x509 -in "$w/ci.pem" -noout -enddate | sed 's/notAfter=/   Valid until: /'
     echo "Next:  just secrets <AuthKey_XXXX.p8> <key-id> <issuer-id>"
 
