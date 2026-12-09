@@ -40,20 +40,8 @@ A daily scheduled run checks upstream's latest release. If it's newer than the c
 3. **sign**: signs every executable with the hardened runtime, notarizes and staples the app, then builds, signs, notarizes and staples the DMG. This job holds the secrets and **runs no upstream code**, so a compromised dependency can't reach the certificate or the notary key.
 4. **publish**: attests build provenance, creates the release (with upstream's LICENSE and NOTICE attached), and bumps the cask.
 
-To build by hand, run the workflow from the Actions tab. You can optionally pass a version and `force`.
+To build by hand, run the workflow from the Actions tab. You can optionally pass a version and `force`. Maintainer tasks (signing setup, builds, verifying a release) are recipes in the [justfile](justfile).
 
 ## License
 
 ColimaUI is MIT-licensed by vnknowledge2014; each release carries its LICENSE and NOTICE. The tap's own files (cask, workflow, README) are MIT-licensed; see [LICENSE](LICENSE).
-
-## Maintainer setup
-
-The workflow needs these repository secrets:
-
-| Secret | What it is |
-|---|---|
-| `APPLE_CERTIFICATE` | Base64 of a `.p12` export of the *Developer ID Application* certificate **with its private key** |
-| `APPLE_CERTIFICATE_PASSWORD` | The password chosen when exporting the `.p12` |
-| `APPLE_API_KEY_P8` | Contents of an App Store Connect API key (`AuthKey_XXXX.p8`) |
-| `APPLE_API_KEY_ID` | That key's ID |
-| `APPLE_API_ISSUER` | The issuer ID shown on the App Store Connect *Integrations* page |
