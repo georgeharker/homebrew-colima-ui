@@ -2,8 +2,8 @@ cask "colima-ui" do
   # version and sha256 are rewritten by .github/workflows/build.yml after each
   # signed, notarized build is published. Until the first build runs, this cask
   # points at a release that doesn't exist yet.
-  version "0.0.0"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  version "0.3.10"
+  sha256 "ab7ac0d2a80af8e955f4c2b24070391a1fb7c64b490c5398c2ff0ec4e9321f90"
 
   url "https://github.com/georgeharker/homebrew-colima-ui/releases/download/v#{version}/ColimaUI_#{version}_aarch64.dmg",
       verified: "github.com/georgeharker/homebrew-colima-ui/"
