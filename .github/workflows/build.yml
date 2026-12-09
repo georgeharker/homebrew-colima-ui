@@ -1,0 +1,383 @@
+# Builds upstream ColimaUI releases, signs and notarizes them with a Developer
+# ID, and publishes them for the cask in Casks/colima-ui.rb.
+#
+# Security model: upstream's build (npm install scripts, Cargo build scripts,
+# every dependency) runs in `build`, which has NO secrets. Signing and
+# notarization run in `sign`, which has the secrets but never executes upstream
+# code: it only codesigns, zips and submits files. A compromised dependency can
+# at worst produce a bad app (which we'd then sign, as with any build), but it
+# can never read the signing certificate or the notary key.
+name: Build ColimaUI
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream version to build (e.g. 0.3.10). Empty = latest upstream release."
+        required: false
+      force:
+        description: "Rebuild even if this version is already released here"
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-colima-ui
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: vnknowledge2014/colima-ui
+  TARGET: aarch64-apple-darwin
+  SIGNING_IDENTITY: "Developer ID Application: George Harker (B8V3694RNX)"
+  TEAM_ID: B8V3694RNX
+
+jobs:
+  # ===== What (if anything) to build =====
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+      bump_cask: ${{ steps.plan.outputs.bump_cask }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION:-}" ]]; then
+            tag="v${INPUT_VERSION#v}"
+          else
+            tag=$(gh api "repos/${UPSTREAM}/releases/latest" --jq .tag_name)
+          fi
+          version="${tag#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream tag: ${tag}"
+            exit 1
+          fi
+          # Pin the exact commit: a tag can be moved, a SHA can't.
+          sha=$(gh api "repos/${UPSTREAM}/commits/${tag}" --jq .sha)
+          current=$(sed -n 's/^ *version "\(.*\)"$/\1/p' Casks/colima-ui.rb)
+
+          build=true
+          if [[ "${FORCE:-false}" != "true" ]] \
+             && gh release view "v${version}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v${version} is already released here; nothing to do."
+            build=false
+          fi
+
+          # Only move the cask forwards. An older version built by hand gets a
+          # release, but the cask keeps pointing at the newest one.
+          newest=$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n1)
+          bump_cask=false
+          [[ "$newest" == "$version" ]] && bump_cask=true
+
+          {
+            echo "build=${build}"
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "sha=${sha}"
+            echo "bump_cask=${bump_cask}"
+          } >> "$GITHUB_OUTPUT"
+          echo "upstream ${tag} (${sha}); cask at ${current}; build=${build}; bump_cask=${bump_cask}"
+
+  # ===== Build unsigned. No secrets in this job. =====
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.plan.outputs.sha }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src/src-tauri -> target
+
+      # Upstream's own release workflow stamps the version into these files at
+      # release time; the tagged commit still carries the previous one.
+      - name: Stamp version
+        working-directory: src
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            p.version = process.env.VERSION;
+            fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
+          '
+          sed -i '' "s/^version = \".*\"/version = \"${VERSION}\"/" src-tauri/Cargo.toml
+
+      - run: npm ci
+        working-directory: src
+
+      # Overrides merged over upstream's tauri.conf.json:
+      # - version: as above.
+      # - no updater artifacts, and the in-app updater points at this repo,
+      #   which never publishes a manifest. Otherwise "Check for updates" could
+      #   replace this signed build with upstream's unsigned one, behind
+      #   Homebrew's back. Homebrew handles updates.
+      - name: Build app (unsigned)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/tap-overrides.json" <<EOF
+          {
+            "version": "${VERSION}",
+            "bundle": { "createUpdaterArtifacts": false },
+            "plugins": {
+              "updater": {
+                "endpoints": ["https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json"]
+              }
+            }
+          }
+          EOF
+          npx tauri build --target "$TARGET" --bundles app --no-sign \
+            --config "$RUNNER_TEMP/tap-overrides.json"
+
+      - name: Check the build
+        run: |
+          set -euo pipefail
+          app="src/src-tauri/target/${TARGET}/release/bundle/macos/ColimaUI.app"
+          plist_version=$(defaults read "$PWD/$app/Contents/Info.plist" CFBundleShortVersionString)
+          [[ "$plist_version" == "$VERSION" ]] || { echo "::error::Info.plist says ${plist_version}"; exit 1; }
+          cli_version=$("$app/Contents/MacOS/cui" --version)
+          [[ "$cli_version" == "cui ${VERSION}" ]] || { echo "::error::cui says '${cli_version}'"; exit 1; }
+          ls -la "$app/Contents/MacOS"
+          # tar keeps permissions and symlinks; upload-artifact does not.
+          tar -C "$(dirname "$app")" -czf "$RUNNER_TEMP/ColimaUI.app.tar.gz" ColimaUI.app
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-app
+          path: ${{ runner.temp }}/ColimaUI.app.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  # ===== Sign + notarize. Secrets live here; no upstream code runs here. =====
+  sign:
+    needs: [plan, build]
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-app
+          path: ${{ runner.temp }}
+
+      - name: Unpack
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          tar -C work -xzf "$RUNNER_TEMP/ColimaUI.app.tar.gz"
+
+      - name: Import signing certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          kc_pass=$(openssl rand -hex 24)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$keychain" >/dev/null
+          existing=()
+          while IFS= read -r k; do existing+=("$k"); done \
+            < <(security list-keychains -d user | sed -E 's/^ *"(.*)"$/\1/')
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security find-identity -v -p codesigning "$keychain" | grep -F "$SIGNING_IDENTITY"
+
+      - name: Write notary API key
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+
+      # Inside-out: every nested Mach-O first, then the bundle (which signs the
+      # main executable and seals the rest). Hardened runtime + secure
+      # timestamp are both required for notarization.
+      - name: Sign app
+        run: |
+          set -euo pipefail
+          app=work/ColimaUI.app
+          main=$(defaults read "$PWD/$app/Contents/Info.plist" CFBundleExecutable)
+          while IFS= read -r -d '' f; do
+            [[ "$f" == "$app/Contents/MacOS/$main" ]] && continue
+            if file -b "$f" | grep -q 'Mach-O'; then
+              echo "signing $f"
+              codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$f"
+            fi
+          done < <(find "$app/Contents" -type f -print0)
+          codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          for f in "$app"/Contents/MacOS/*; do
+            codesign -dv "$f" 2>&1 | grep -E 'TeamIdentifier|flags'
+            codesign -dv "$f" 2>&1 | grep -q "TeamIdentifier=${TEAM_ID}"
+          done
+
+      - name: Notarize + staple app
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent work/ColimaUI.app "$RUNNER_TEMP/ColimaUI.zip"
+          out=$(xcrun notarytool submit "$RUNNER_TEMP/ColimaUI.zip" \
+                  --key "$RUNNER_TEMP/notary.p8" --key-id "$APPLE_API_KEY_ID" \
+                  --issuer "$APPLE_API_ISSUER" --wait --timeout 45m --output-format json)
+          echo "$out"
+          id=$(echo "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          status=$(echo "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+          if [[ "$status" != "Accepted" ]]; then
+            xcrun notarytool log "$id" --key "$RUNNER_TEMP/notary.p8" \
+              --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER"
+            exit 1
+          fi
+          xcrun stapler staple work/ColimaUI.app
+          spctl -a -vv -t exec work/ColimaUI.app
+
+      - name: Build, sign, notarize + staple DMG
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          dmg="ColimaUI_${VERSION}_aarch64.dmg"
+          mkdir -p dmgroot
+          ditto work/ColimaUI.app dmgroot/ColimaUI.app
+          ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "ColimaUI" -srcfolder dmgroot -fs HFS+ -format UDZO -ov "$dmg"
+          codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$dmg"
+          xcrun notarytool submit "$dmg" \
+            --key "$RUNNER_TEMP/notary.p8" --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER" --wait --timeout 45m
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl -a -vv -t open --context context:primary-signature "$dmg"
+          mkdir -p out && mv "$dmg" out/
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-dmg
+          path: out/*.dmg
+          retention-days: 3
+          if-no-files-found: error
+
+  # ===== Attest, release, bump the cask. No signing secrets here. =====
+  publish:
+    needs: [plan, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-dmg
+          path: out
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: out/*.dmg
+
+      - name: Fetch upstream LICENSE and NOTICE
+        run: |
+          set -euo pipefail
+          for f in LICENSE NOTICE; do
+            curl -fsSL "https://raw.githubusercontent.com/${UPSTREAM}/${SHA}/${f}" -o "out/${f}"
+            [[ -s "out/${f}" ]]
+          done
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ needs.plan.outputs.bump_cask }}
+        run: |
+          set -euo pipefail
+          dmg="out/ColimaUI_${VERSION}_aarch64.dmg"
+          notes=$(cat <<EOF
+          ColimaUI ${VERSION}, built from upstream [\`${TAG}\`](https://github.com/${UPSTREAM}/releases/tag/${TAG}) at commit [\`${SHA:0:7}\`](https://github.com/${UPSTREAM}/commit/${SHA}).
+
+          Signed with Developer ID (team ${TEAM_ID}) and notarized by Apple. Apple silicon only. The in-app updater is disabled; update with \`brew upgrade --cask colima-ui\`.
+
+          Verify this DMG was built by this repo's workflow from that commit:
+          \`\`\`
+          gh attestation verify ColimaUI_${VERSION}_aarch64.dmg -R ${GITHUB_REPOSITORY}
+          \`\`\`
+
+          ColimaUI is MIT-licensed by vnknowledge2014; LICENSE and NOTICE are attached.
+          EOF
+          )
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            gh release upload "v${VERSION}" "$dmg" out/LICENSE out/NOTICE --clobber
+          else
+            gh release create "v${VERSION}" "$dmg" out/LICENSE out/NOTICE \
+              --title "ColimaUI ${VERSION}" --notes "$notes" --latest="${BUMP}"
+          fi
+
+      - name: Bump cask
+        if: needs.plan.outputs.bump_cask == 'true'
+        run: |
+          set -euo pipefail
+          sum=$(sha256sum "out/ColimaUI_${VERSION}_aarch64.dmg" | cut -d' ' -f1)
+          sed -i -E \
+            -e "s/^( *version )\".*\"$/\1\"${VERSION}\"/" \
+            -e "s/^( *sha256 )\"[0-9a-f]{64}\"$/\1\"${sum}\"/" \
+            Casks/colima-ui.rb
+          git diff --stat
+          if git diff --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "colima-ui ${VERSION}"
+          git pull --rebase
+          git push
