@@ -166,7 +166,9 @@ verify version:
     hdiutil attach -nobrowse -readonly -quiet -mountpoint "$d/mnt" "$d/$dmg"
     spctl -a -vv -t exec "$d/mnt/ColimaUI.app"
     for f in "$d"/mnt/ColimaUI.app/Contents/MacOS/*; do
-      codesign -dv "$f" 2>&1 | grep -q "TeamIdentifier={{ team_id }}" \
+      # Capture first: `codesign | grep -q` can SIGPIPE codesign and fail under pipefail.
+      info=$(codesign -dv "$f" 2>&1)
+      [[ "$info" == *"TeamIdentifier={{ team_id }}"* ]] \
         || { echo "$f is not signed by team {{ team_id }}" >&2; exit 1; }
     done
     echo "OK: ColimaUI {{ version }} is attested, notarized and signed by team {{ team_id }}."

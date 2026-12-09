@@ -248,8 +248,12 @@ jobs:
           codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
           for f in "$app"/Contents/MacOS/*; do
-            codesign -dv "$f" 2>&1 | grep -E 'TeamIdentifier|flags'
-            codesign -dv "$f" 2>&1 | grep -q "TeamIdentifier=${TEAM_ID}"
+            # Capture first: `codesign | grep -q` can SIGPIPE codesign and
+            # fail the step under pipefail.
+            info=$(codesign -dv "$f" 2>&1)
+            grep -E 'TeamIdentifier|flags' <<<"$info"
+            [[ "$info" == *"TeamIdentifier=${TEAM_ID}"* ]] \
+              || { echo "::error::$f is not signed by team ${TEAM_ID}"; exit 1; }
           done
 
       - name: Notarize + staple app
